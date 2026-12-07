@@ -16,7 +16,7 @@ enum AutomaticLoginFailureType {
   invalidCredentials,
   sliderFailed,
   passwordRequired,
-  verificationCodeRequired,
+  verificationCodeFailed,
   other,
 }
 
@@ -96,6 +96,10 @@ class _WebLoginPageState extends State<WebLoginPage> {
   bool _verificationCodeRequested = false;
   bool _verificationCodePrompted = false;
   bool _verificationCodeDialogOpen = false;
+  bool _verificationCodeSubmitted = false;
+  bool _verificationSliderStarted = false;
+  bool _verificationPostSubmitSliderStarted = false;
+  bool _usedVerificationCodeLogin = false;
   bool _followedPortal = false;
   late bool _showWebContent;
 
@@ -139,16 +143,21 @@ class _WebLoginPageState extends State<WebLoginPage> {
   }
 
   Future<void> _init() async {
-    if (widget.automaticLogin && widget.hasCredentials) {
+    if (widget.automaticLogin) {
       try {
-        final assets = await Future.wait([
-          rootBundle.loadString(_automationAsset),
-          rootBundle.loadString(_trajectoryAsset),
-        ]);
-        _automationSource = assets[0];
-        _trajectoryDataUrl =
-            'data:application/json;base64,${base64Encode(utf8.encode(assets[1]))}';
+        final automation = await rootBundle.load(_automationAsset);
+        final trajectory = await rootBundle.load(_trajectoryAsset);
+        _automationSource = utf8.decode(automation.buffer.asUint8List(
+          automation.offsetInBytes,
+          automation.lengthInBytes,
+        ));
+        _trajectoryDataUrl = 'data:application/json;base64,'
+            '${base64Encode(trajectory.buffer.asUint8List(
+          trajectory.offsetInBytes,
+          trajectory.lengthInBytes,
+        ))}';
       } catch (error) {
+        debugPrint('[WebLoginPage] Failed to load automation assets: $error');
         if (mounted) {
           setState(() {
             _status = '加载自动登录脚本失败：$error';
@@ -174,6 +183,8 @@ class _WebLoginPageState extends State<WebLoginPage> {
             if (!mounted) return;
             _document++;
             _verificationCodeTimer?.cancel();
+            _verificationSliderStarted = false;
+            _verificationPostSubmitSliderStarted = false;
             _startPageLoadTimeout();
             setState(() {
               _currentUrl = url;
@@ -316,31 +327,60 @@ class _WebLoginPageState extends State<WebLoginPage> {
   }
 
   Future<void> _prepareVerificationCodeLogin(int document) async {
-    if (widget.automaticLogin && widget.onAutomaticLoginFailure != null) {
-      _reportAutomaticLoginFailure(const AutomaticLoginFailure(
-        AutomaticLoginFailureType.verificationCodeRequired,
-      ));
+    final automatic = widget.automaticLogin;
+    if (automatic) _usedVerificationCodeLogin = true;
+    if (automatic && _verificationCodeSubmitted) {
+      setState(() {
+        _verificationCodeMode = true;
+        _showWebContent = false;
+        _status = '正在完成登录安全验证…';
+      });
+      try {
+        await _installVerificationSlider();
+        if (_isCurrentAuthDocument(document)) {
+          _startVerificationSlider(document, afterSubmission: true);
+        }
+      } catch (error) {
+        _reportAutomaticLoginFailure(AutomaticLoginFailure(
+          AutomaticLoginFailureType.verificationCodeFailed,
+          '滑动验证码启动失败：$error',
+        ));
+      }
       return;
     }
-
     setState(() {
-      _verificationCodeMode = widget.requestVerificationCode;
-      _showWebContent = true;
-      _status = '请获取短信验证码，并在学校页面完成安全验证。';
+      _verificationCodeMode = automatic || widget.requestVerificationCode;
+      _showWebContent = !automatic;
+      _status = automatic ? '正在获取短信验证码…' : '请获取短信验证码，并在学校页面完成安全验证。';
     });
-    final requestCode =
-        widget.requestVerificationCode && !_verificationCodeRequested;
-    if (requestCode) _verificationCodeRequested = true;
+    final requestCode = (automatic || widget.requestVerificationCode) &&
+        !_verificationCodeRequested;
     try {
+      if (automatic && requestCode) {
+        await _installVerificationSlider();
+        if (!_isCurrentAuthDocument(document)) return;
+      }
       final requested = await _loginForm.prepareVerificationCode(
         username: widget.autoFillUsername?.trim() ?? '',
         requestCode: requestCode,
       );
+      if (requested) _verificationCodeRequested = true;
       if (requested && _isCurrentAuthDocument(document)) {
-        setState(() => _status = '请完成学校页面上的安全验证。收到短信后即可填写验证码。');
+        if (automatic) {
+          setState(() => _status = '正在完成安全验证并等待短信验证码…');
+          _startVerificationSlider(document);
+        } else {
+          setState(() => _status = '请完成学校页面上的安全验证。收到短信后即可填写验证码。');
+        }
       }
-    } catch (_) {
-      // The official form remains available if it changed during autofill.
+    } catch (error) {
+      if (automatic) {
+        _reportAutomaticLoginFailure(AutomaticLoginFailure(
+          AutomaticLoginFailureType.verificationCodeFailed,
+          '获取短信验证码失败：$error',
+        ));
+        return;
+      }
     }
     if (_verificationCodeMode &&
         _isCurrentAuthDocument(document) &&
@@ -349,9 +389,76 @@ class _WebLoginPageState extends State<WebLoginPage> {
     }
   }
 
+  Future<void> _installVerificationSlider() async {
+    final source = _automationSource;
+    final trajectory = _trajectoryDataUrl;
+    if (source == null || trajectory == null) {
+      throw StateError('滑动验证码资源不可用');
+    }
+    final bootstrap =
+        _buildChromeCompatibilityLayer(trajectory, sliderOnly: true);
+    await _controller.runJavaScript('$bootstrap\n$source');
+  }
+
+  void _startVerificationSlider(int document, {bool afterSubmission = false}) {
+    if (afterSubmission) {
+      if (_verificationPostSubmitSliderStarted) return;
+      _verificationPostSubmitSliderStarted = true;
+    } else {
+      if (_verificationSliderStarted) return;
+      _verificationSliderStarted = true;
+    }
+    final afterSubmissionJson = jsonEncode(afterSubmission);
+    unawaited(_controller.runJavaScript('''
+(async function () {
+  try {
+    const afterSubmission = $afterSubmissionJson;
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      if (!afterSubmission && document.querySelector('#loginViewDiv form#phoneFromId .get-code-tip')) return;
+      if (afterSubmission && location.pathname !== '/authserver/login') return;
+      if (window.__njuHasSliderCaptcha && window.__njuHasSliderCaptcha()) {
+        await window.__njuSolveSliderCaptcha(afterSubmission);
+        return;
+      }
+      if (afterSubmission) {
+        const error = document.querySelector('.login-main #showErrorTip');
+        if (error && error.textContent.trim()) throw new Error(error.textContent.trim());
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error(afterSubmission ? '等待登录结果超时' : '等待滑动验证码超时');
+  } catch (error) {
+    window.$_bridgeName.postMessage(JSON.stringify({
+      id: 'verification-slider',
+      message: {
+        action: 'verificationSliderFailed',
+        detail: error && error.message || String(error)
+      }
+    }));
+  }
+})();
+''').catchError((Object error) {
+      if (_isCurrentAuthDocument(document)) {
+        _reportAutomaticLoginFailure(AutomaticLoginFailure(
+          AutomaticLoginFailureType.verificationCodeFailed,
+          '滑动验证码启动失败：$error',
+        ));
+      }
+    }));
+  }
+
   void _watchForVerificationCode(int document, int remaining) {
     _verificationCodeTimer?.cancel();
-    if (remaining == 0) return;
+    if (remaining == 0) {
+      if (widget.automaticLogin) {
+        _reportAutomaticLoginFailure(const AutomaticLoginFailure(
+          AutomaticLoginFailureType.verificationCodeFailed,
+          '等待短信验证码发送超时。',
+        ));
+      }
+      return;
+    }
     _verificationCodeTimer = Timer(const Duration(seconds: 1), () async {
       if (!_isCurrentAuthDocument(document) || _verificationCodePrompted) {
         return;
@@ -366,6 +473,8 @@ class _WebLoginPageState extends State<WebLoginPage> {
         return;
       }
       if (sent && ModalRoute.of(context)?.isCurrent == true) {
+        _automaticLoginTimeout?.cancel();
+        _automaticLoginStallTimer?.cancel();
         await _showVerificationCodeDialog();
       } else {
         _watchForVerificationCode(document, remaining - 1);
@@ -421,15 +530,35 @@ class _WebLoginPageState extends State<WebLoginPage> {
       _verificationCodeDialogOpen = false;
     }
 
-    if (code == null || !_isCurrentAuthDocument(document)) return;
+    if (!_isCurrentAuthDocument(document)) return;
+    if (code == null) {
+      if (widget.automaticLogin) {
+        _reportAutomaticLoginFailure(const AutomaticLoginFailure(
+          AutomaticLoginFailureType.verificationCodeFailed,
+          '已取消短信验证码登录。',
+        ));
+      }
+      return;
+    }
     setState(() => _status = '正在提交短信验证码…');
+    _verificationCodeSubmitted = true;
     var submitted = false;
     try {
       submitted = await _loginForm.submitVerificationCode(code);
     } catch (_) {}
     if (!_isCurrentAuthDocument(document)) return;
-    setState(() =>
-        _status = submitted ? '已提交短信验证码，请留意学校页面的登录结果。' : '请在学校页面填写短信验证码并登录。');
+    if (submitted && widget.automaticLogin) {
+      _startVerificationSlider(document, afterSubmission: true);
+    }
+    if (!submitted && widget.automaticLogin) {
+      _reportAutomaticLoginFailure(const AutomaticLoginFailure(
+        AutomaticLoginFailureType.verificationCodeFailed,
+        '提交短信验证码失败。',
+      ));
+      return;
+    }
+    setState(
+        () => _status = submitted ? '已提交短信验证码，正在等待登录结果…' : '请在学校页面填写短信验证码并登录。');
   }
 
   Future<void> _injectAutoLogin() async {
@@ -623,7 +752,8 @@ class _WebLoginPageState extends State<WebLoginPage> {
     }
   }
 
-  String _buildChromeCompatibilityLayer(String trajectoryDataUrl) {
+  String _buildChromeCompatibilityLayer(String trajectoryDataUrl,
+      {bool sliderOnly = false}) {
     final settingsJson = jsonEncode({
       'nju_auto_login_pending': true,
       'nju_auth_auto_login': true,
@@ -633,11 +763,13 @@ class _WebLoginPageState extends State<WebLoginPage> {
       'nju_debug_mode': false,
     });
     final trajectoryJson = jsonEncode(trajectoryDataUrl);
+    final sliderOnlyJson = jsonEncode(sliderOnly);
 
     return '''
 (function () {
   if (window.__njuAutoAuthInjected) return;
   window.__njuAutoAuthInjected = true;
+  window.__njuSliderOnly = $sliderOnlyJson;
 
   const settings = $settingsJson;
   const trajectoryUrl = $trajectoryJson;
@@ -752,6 +884,21 @@ class _WebLoginPageState extends State<WebLoginPage> {
           _handleLoginCompleteMessage(message);
           await _replyToBridge(id, const <String, dynamic>{});
           break;
+        case 'verificationSliderFailed':
+          if (_verificationCodeMode &&
+              (!_verificationCodePrompted ||
+                  _verificationPostSubmitSliderStarted) &&
+              _isAuthPage(_currentUrl) &&
+              widget.automaticLogin) {
+            final detail = message['detail']?.toString() ?? '';
+            _reportAutomaticLoginFailure(AutomaticLoginFailure(
+              AutomaticLoginFailureType.verificationCodeFailed,
+              detail.contains('NJU_SLIDER_FAILED_TWICE')
+                  ? '连续两次滑动验证码均未通过。'
+                  : '滑动验证码未通过：$detail',
+            ));
+          }
+          break;
         case 'recordSliderCaptchaDebug':
           // Debug recording is deliberately disabled by the compatibility
           // settings, but the extension API remains complete.
@@ -839,6 +986,7 @@ class _WebLoginPageState extends State<WebLoginPage> {
     _automaticLoginTimeout?.cancel();
     _automaticLoginStallTimer?.cancel();
     _pageLoadTimeout?.cancel();
+    _verificationCodeTimer?.cancel();
     widget.onAutomaticLoginFailure?.call(failure);
   }
 
@@ -901,6 +1049,17 @@ class _WebLoginPageState extends State<WebLoginPage> {
         );
         if (!_canCheckSession(document)) return;
         if (session != null) {
+          final ready = await widget.authService.isSessionReady(session);
+          if (!_canCheckSession(document)) return;
+          if (!ready) {
+            if (attempt == 0) {
+              setState(() => _status = '已进入课表系统，正在等待课表接口完成认证…');
+            }
+            if (attempt < 7) {
+              await Future<void>.delayed(const Duration(milliseconds: 750));
+            }
+            continue;
+          }
           final destination = await _controller.currentUrl();
           if (!_canCheckSession(document)) return;
           if (destination == null || !_isTargetArea(destination)) return;
@@ -918,7 +1077,15 @@ class _WebLoginPageState extends State<WebLoginPage> {
         }
       }
       if (_canCheckSession(document)) {
-        setState(() => _status = '未读到课表系统的登录会话，可点击检查登录状态重试。');
+        setState(() => _status = '未能确认课表接口的登录状态。');
+        if (widget.automaticLogin) {
+          _reportAutomaticLoginFailure(AutomaticLoginFailure(
+            _usedVerificationCodeLogin
+                ? AutomaticLoginFailureType.verificationCodeFailed
+                : AutomaticLoginFailureType.other,
+            '课表接口仍要求登录，请重新尝试。',
+          ));
+        }
       }
     } catch (_) {
       if (_canCheckSession(document)) {

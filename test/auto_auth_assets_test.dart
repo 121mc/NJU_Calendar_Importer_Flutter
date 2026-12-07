@@ -16,9 +16,13 @@ void main() {
 
       expect(
         sha256.convert(utf8.encode(script)).toString(),
-        '556ac274ae40df926374796d5ced093191a19f1a2b24390a80d380a45673efd6',
+        'b407f0808df1bc7da4642f26730b327dde6e7737154f392242272fd45481f43b',
       );
-      expect(script, contains('solveSliderCaptcha(maxAttempts = 2)'));
+      expect(
+          script,
+          contains(
+              'solveSliderCaptcha(maxAttempts = 2, waitForSubmission = true)'));
+      expect(script, contains('solveSliderCaptcha(2, waitForSubmission)'));
       expect(script, contains('submitLoginAndSolveSlider(loginViewDiv)'));
       expect(script.indexOf("typeof window.startLogin === 'function'"),
           lessThan(script.indexOf('return solveSliderCaptcha();')));

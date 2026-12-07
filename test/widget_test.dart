@@ -140,14 +140,18 @@ class WidgetFakeCalendarPlatform extends DeviceCalendarPlusPlatform
 
 class WidgetFakeAuthService extends AuthService {
   WidgetFakeAuthService(
-      {this.restoredSession, this.capturedSessions = const []})
+      {this.restoredSession,
+      this.capturedSessions = const [],
+      this.sessionReady = true})
       : super(StorageService());
 
   final SessionInfo? restoredSession;
   final List<SessionInfo?> capturedSessions;
+  final bool sessionReady;
   var clearSessionCalls = 0;
   var clearWebViewCookiesCalls = 0;
   var cookieReads = 0;
+  var sessionReadyChecks = 0;
   SessionInfo? savedSession;
 
   @override
@@ -175,6 +179,12 @@ class WidgetFakeAuthService extends AuthService {
 
   @override
   Future<void> saveSession(SessionInfo session) async => savedSession = session;
+
+  @override
+  Future<bool> isSessionReady(SessionInfo session) async {
+    sessionReadyChecks += 1;
+    return sessionReady;
+  }
 }
 
 class WidgetFakeSettingsService extends SettingsService {
@@ -1306,27 +1316,28 @@ void main() {
     expect(await form.detect(), NjuLoginFormType.password);
   });
 
-  testWidgets('SMS login requests one code and returns to the semester picker',
+  testWidgets('SMS login solves the slider in the background before prompting',
       (tester) async {
     final verifiedSession = _undergradSession();
     final auth =
         WidgetFakeAuthService(capturedSessions: [null, verifiedSession]);
     final schedule = WidgetFakeScheduleService(options: _semesterOptions());
-    final background = await _startBackgroundLogin(
+    await _startBackgroundLogin(
       tester,
       auth: auth,
       schedule: schedule,
       settings: const AutoLoginSettings(username: '123456789'),
     );
-    background.onAutomaticLoginFailure!.call(const AutomaticLoginFailure(
-      AutomaticLoginFailureType.verificationCodeRequired,
-    ));
-    await tester.pumpAndSettle();
-    expect(find.text('需要短信验证码'), findsOneWidget);
-    await tester.tap(find.text('继续验证码登录'));
-    await tester.pumpAndSettle();
-
     final platform = WebViewPlatform.instance as WidgetFakeWebViewPlatform;
+    await tester.runAsync(() async {
+      for (var attempt = 0;
+          attempt < 100 && platform.controller == null;
+          attempt++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    });
+    await tester.pump();
+    expect(find.byType(WebLoginPage), findsOneWidget);
     final controller = platform.controller!;
     final courseUrl = AuthService.courseAppUrl(SchoolType.undergrad);
     final authUrl =
@@ -1349,26 +1360,41 @@ void main() {
 
     controller.navigate(authUrl);
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
     expect(find.byType(TextField), findsNothing);
-    controller.navigate(authUrl);
-    await tester.pump();
+    expect(find.text('需要短信验证码'), findsNothing);
+    expect(find.byType(WebLoginPage), findsOneWidget);
     expect(
         controller.scripts.where((script) =>
             script.contains('const shouldRequest = true;') &&
             script.contains('const username = "123456789";')),
         hasLength(1));
+    expect(
+        controller.scripts.any((script) =>
+            script.contains('window.__njuSliderOnly = true;') &&
+            script.contains('solveSliderCaptcha(maxAttempts = 2')),
+        isTrue);
+    expect(
+        controller.scripts.any((script) =>
+            script.contains('window.__njuSolveSliderCaptcha(afterSubmission)')),
+        isTrue);
     codeSent = true;
     await tester.pump(const Duration(seconds: 1));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 200));
     await tester.enterText(find.byType(TextField), '123456');
     await tester.pump();
-    await tester.tap(find.widgetWithText(FilledButton, '登录'));
-    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '登录').last);
+    await tester.pump(const Duration(milliseconds: 200));
     expect(
         controller.scripts.where((script) =>
             script.contains('setValue(input, "123456");') &&
             script.contains('submit.click()')),
         hasLength(1));
+    expect(
+        controller.scripts.any((script) =>
+            script.contains('const afterSubmission = true;') &&
+            script.contains('window.__njuSolveSliderCaptcha(afterSubmission)')),
+        isTrue);
 
     controller.navigate(SchoolType.undergrad.appShowUrl);
     await tester.pump();
@@ -1381,12 +1407,40 @@ void main() {
     expect(auth.cookieReads, 1);
     expect(auth.savedSession, isNull);
     await tester.pump(const Duration(milliseconds: 750));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 200));
     expect(auth.cookieReads, 2);
     expect(auth.savedSession, verifiedSession);
     expect(find.byType(WebLoginPage), findsNothing);
     expect(schedule.optionFetchCalls, 1);
     expect(find.text('拉取所选学期课表'), findsOneWidget);
+  });
+
+  testWidgets('course page cookies do not finish login before its API responds',
+      (tester) async {
+    final auth = WidgetFakeAuthService(
+      capturedSessions: [_undergradSession()],
+      sessionReady: false,
+    );
+    await _startBackgroundLogin(tester, auth: auth);
+    final platform = WebViewPlatform.instance as WidgetFakeWebViewPlatform;
+    await tester.runAsync(() async {
+      for (var attempt = 0;
+          attempt < 100 && platform.controller == null;
+          attempt++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    });
+    await tester.pump();
+    platform.controller!
+        .navigate(AuthService.courseAppUrl(SchoolType.undergrad));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(auth.sessionReadyChecks, 1);
+    expect(auth.savedSession, isNull);
+    expect(find.byType(WebLoginPage), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 750));
   });
 
   testWidgets('post-slider login failure shows credential error', (

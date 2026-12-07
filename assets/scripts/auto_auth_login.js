@@ -8,7 +8,7 @@
 
   let sliderInteractionStarted = false;
   const markSliderLoginSubmitted = () => {
-    if (sliderInteractionStarted) {
+    if (sliderInteractionStarted && window.__njuSliderOnly !== true) {
       sessionStorage.setItem('nju_slider_login_submitted', '1');
     }
   };
@@ -529,7 +529,7 @@
     };
   }
 
-  async function solveSliderCaptcha(maxAttempts = 2) {
+  async function solveSliderCaptcha(maxAttempts = 2, waitForSubmission = true) {
     const debugState = await chrome.storage.local.get('nju_debug_mode');
     const sliderDebugEnabled = debugState.nju_debug_mode === true;
     let previousChallengeFingerprint = null;
@@ -684,6 +684,7 @@
             stage = '校验成功';
             outcome = { type: 'success-class', message: '检测到 sliderContainer_success' };
             await writeDebugRecord('success');
+            if (!waitForSubmission) return true;
             log('Slider verified; waiting for login submission...');
             const loginOutcome = await waitForLoginOutcome(6000);
             if (loginOutcome.success) return true;
@@ -793,6 +794,13 @@
     'nju_auto_login_pending', 'nju_username', 'nju_password',
     'nju_auth_auto_login', 'nju_page_auto_login'
   ]);
+
+  if (window.__njuSliderOnly === true) {
+    window.__njuHasSliderCaptcha = () => getSliderElements() !== null;
+    window.__njuSolveSliderCaptcha = (waitForSubmission = false) =>
+      solveSliderCaptcha(2, waitForSubmission);
+    return;
+  }
 
   const isPending = data.nju_auto_login_pending;
   const authAutoLoginEnabled = data.nju_auth_auto_login ?? data.nju_page_auto_login === true;

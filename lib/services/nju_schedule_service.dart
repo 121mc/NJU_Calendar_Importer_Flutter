@@ -548,9 +548,8 @@ class NjuScheduleService {
           lower.startsWith('<html') ||
           lower.contains('<body') ||
           lower.contains('<head')) {
-        final preview = text.replaceAll('\n', ' ').replaceAll('\r', ' ');
         throw Exception(
-          '$apiName 返回的是 HTML 页面，不是 JSON。通常表示登录态失效、未正确跳转到目标应用，或接口被重定向。前120字符：${preview.substring(0, preview.length > 120 ? 120 : preview.length)}',
+          '$apiName 返回了网页而非课表数据，登录态可能已失效。请重新登录。',
         );
       }
 

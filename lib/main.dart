@@ -485,10 +485,11 @@ class _HomePageState extends State<HomePage> {
         message = '当前页面使用密码登录。请到学校页面输入密码。';
         loginAction = '手动登录';
         break;
-      case AutomaticLoginFailureType.verificationCodeRequired:
-        title = '需要短信验证码';
-        message = '学校当前要求使用学号和短信验证码登录。继续后将自动填写学号并点击获取验证码，请在学校页面完成安全验证。';
-        loginAction = '继续验证码登录';
+      case AutomaticLoginFailureType.verificationCodeFailed:
+        title = '短信验证码登录失败';
+        message =
+            failure.detail.trim().isEmpty ? '未能完成短信验证码登录。' : failure.detail;
+        loginAction = null;
         break;
       case AutomaticLoginFailureType.other:
         title = '自动登录失败';
@@ -533,15 +534,11 @@ class _HomePageState extends State<HomePage> {
         false;
 
     if (openManualLogin && mounted) {
-      await _openManualWebLogin(
-        requestVerificationCode:
-            failure.type == AutomaticLoginFailureType.verificationCodeRequired,
-      );
+      await _openManualWebLogin();
     }
   }
 
-  Future<void> _openManualWebLogin(
-      {required bool requestVerificationCode}) async {
+  Future<void> _openManualWebLogin() async {
     final session = await Navigator.of(context).push<SessionInfo>(
       MaterialPageRoute(
         builder: (_) => WebLoginPage(
@@ -551,7 +548,6 @@ class _HomePageState extends State<HomePage> {
           autoFillUsername: _autoLoginSettings.username,
           autoFillPassword: _autoLoginSettings.password,
           automaticLogin: false,
-          requestVerificationCode: requestVerificationCode,
         ),
       ),
     );

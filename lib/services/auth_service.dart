@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:cookie_jar/cookie_jar.dart';
 import 'package:dio/dio.dart';
 import 'package:dio_cookie_manager/dio_cookie_manager.dart';
@@ -163,6 +165,25 @@ class AuthService {
     );
 
     return dio;
+  }
+
+  Future<bool> isSessionReady(SessionInfo session) async {
+    if (session.schoolType != SchoolType.undergrad) return true;
+    try {
+      final dio = await buildAuthenticatedDio(session);
+      final response = await dio.get<String>(
+        'https://ehallapp.nju.edu.cn/jwapp/sys/wdkb/modules/jshkcb/dqxnxq.do',
+        options: Options(responseType: ResponseType.plain),
+      );
+      if (response.statusCode != 200) return false;
+      final data = jsonDecode(response.data ?? '');
+      return data is Map &&
+          data['datas'] is Map &&
+          (data['datas'] as Map)['dqxnxq'] is Map &&
+          ((data['datas'] as Map)['dqxnxq'] as Map)['rows'] is List;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<List<Cookie>> _collectCookies(

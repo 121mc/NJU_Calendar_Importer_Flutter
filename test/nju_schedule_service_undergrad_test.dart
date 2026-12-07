@@ -34,6 +34,30 @@ void main() {
         cookiesByBaseUrl: {},
       );
 
+  test('HTML from semester API reports a concise login error', () async {
+    final dio = Dio()
+      ..interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (options, handler) => handler.resolve(Response(
+            requestOptions: options,
+            statusCode: 200,
+            data: '<!DOCTYPE html><html><body>login</body></html>',
+          )),
+        ),
+      );
+    final auth = FakeAuthService(dio);
+    final service = NjuScheduleService(auth);
+
+    expect(await auth.isSessionReady(undergradSession()), isFalse);
+
+    await expectLater(
+      service.fetchUndergradSemesterOptions(undergradSession()),
+      throwsA(predicate((error) =>
+          error.toString().contains('返回了网页而非课表数据') &&
+          !error.toString().contains('<!DOCTYPE html>'))),
+    );
+  });
+
   test('fetches undergrad semesters and marks current semester', () async {
     final dio = Dio()
       ..interceptors.add(
