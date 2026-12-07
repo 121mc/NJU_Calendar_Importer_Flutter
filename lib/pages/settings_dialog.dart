@@ -57,14 +57,6 @@ class _SettingsDialogState extends State<SettingsDialog> {
       );
       return;
     }
-    if (_passwordController.text.isEmpty) {
-      await _showValidationDialog(
-        title: '请输入密码',
-        message: '自动登录需要保存统一认证密码。',
-      );
-      return;
-    }
-
     setState(() {
       _saving = true;
     });
@@ -174,7 +166,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                       controller: _passwordController,
                       obscureText: _obscurePassword,
                       decoration: InputDecoration(
-                        labelText: '密码',
+                        labelText: '密码（可选）',
                         prefixIcon: const Icon(Icons.lock_outline),
                         suffixIcon: IconButton(
                           onPressed: () {

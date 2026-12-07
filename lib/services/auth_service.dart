@@ -15,7 +15,8 @@ class AuthService {
   static const loginUrl = 'https://authserver.nju.edu.cn/authserver/login';
   static const _authBaseUrl = 'https://authserver.nju.edu.cn';
   static const _ehallBaseUrl = 'https://ehall.nju.edu.cn';
-  static const _ehallAppBaseUrl = 'https://ehallapp.nju.edu.cn';
+  static const _ehallAppHost = 'ehallapp.nju.edu.cn';
+  static const _ehallAppBaseUrl = 'https://$_ehallAppHost';
 
   static const _browserUserAgent =
       'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 '
@@ -24,6 +25,9 @@ class AuthService {
   Future<SessionInfo?> restoreSession() => _storageService.readSession();
 
   Future<void> clearSession() => _storageService.clearSession();
+
+  Future<void> saveSession(SessionInfo session) =>
+      _storageService.saveSession(session);
 
   Future<void> clearWebViewCookies() async {
     final cookieManager = WebviewCookieManager();
@@ -40,18 +44,32 @@ class AuthService {
     await clearWebViewCookies();
   }
 
-  String _appIndexUrlFor(SchoolType schoolType) {
+  static String courseAppUrl(SchoolType schoolType) {
     switch (schoolType) {
       case SchoolType.undergrad:
-        return 'https://ehallapp.nju.edu.cn/jwapp/sys/wdkb/*default/index.do';
+        return '$_ehallAppBaseUrl/jwapp/sys/wdkb/*default/index.do';
       case SchoolType.graduate:
-        return 'https://ehallapp.nju.edu.cn/gsapp/sys/wdkbapp/*default/index.do';
+        return '$_ehallAppBaseUrl/gsapp/sys/wdkbapp/*default/index.do';
     }
+  }
+
+  static bool isCourseAppUrl(String url, SchoolType schoolType) {
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        uri.host != _ehallAppHost ||
+        uri.port != 443 ||
+        uri.userInfo.isNotEmpty) {
+      return false;
+    }
+    final appPath = Uri.parse(courseAppUrl(schoolType)).path;
+    return uri.path.startsWith(appPath.substring(0, appPath.indexOf('*')));
   }
 
   Future<SessionInfo> captureSessionFromWebView({
     required SchoolType schoolType,
     String? usernameHint,
+    String? pageUrl,
   }) async {
     final cookieManager = WebviewCookieManager();
 
@@ -65,12 +83,10 @@ class AuthService {
     ]);
     final ehallAppCookies = await _collectCookies(cookieManager, [
       _ehallAppBaseUrl,
-      _appIndexUrlFor(schoolType),
+      courseAppUrl(schoolType),
+      if (pageUrl != null && isCourseAppUrl(pageUrl, schoolType)) pageUrl,
     ]);
 
-    if (authCookies.isEmpty) {
-      throw Exception('未从 WebView 读取到统一认证 cookie。');
-    }
     if (ehallAppCookies.isEmpty) {
       throw Exception('未从 WebView 读取到 ehallapp cookie。请在登录后继续等待，直到真正进入课表应用首页。');
     }
@@ -87,18 +103,19 @@ class AuthService {
             ehallAppCookies.map(StoredCookie.fromIoCookie).toList(),
       },
     );
-    await _storageService.saveSession(session);
     return session;
   }
 
   Future<SessionInfo?> readSessionFromWebView({
     required SchoolType schoolType,
     String? usernameHint,
+    String? pageUrl,
   }) async {
     try {
       return await captureSessionFromWebView(
         schoolType: schoolType,
         usernameHint: usernameHint,
+        pageUrl: pageUrl,
       );
     } catch (_) {
       return null;
@@ -141,7 +158,7 @@ class AuthService {
     );
 
     await dio.get<String>(
-      _appIndexUrlFor(session.schoolType),
+      courseAppUrl(session.schoolType),
       options: Options(responseType: ResponseType.plain),
     );
 

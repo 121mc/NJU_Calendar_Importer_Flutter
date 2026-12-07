@@ -79,4 +79,19 @@ void main() {
     expect(settingsService.saved?.password, 'password');
     expect(find.byType(SettingsDialog), findsNothing);
   });
+
+  testWidgets('a student ID can be saved for verification-code login',
+      (tester) async {
+    final settingsService = FakeSettingsService();
+    await tester.pumpWidget(_settingsLauncher(settingsService));
+    await tester.tap(find.text('打开设置'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, '123456789');
+    await tester.tap(find.text('保存登录信息'));
+    await tester.pumpAndSettle();
+
+    expect(settingsService.saved?.username, '123456789');
+    expect(settingsService.saved?.password, isEmpty);
+    expect(find.byType(SettingsDialog), findsNothing);
+  });
 }

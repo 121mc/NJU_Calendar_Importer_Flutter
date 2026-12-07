@@ -2,17 +2,21 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart'
+    show FilteringTextInputFormatter, rootBundle;
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../models/login_models.dart';
 import '../models/school_type.dart';
 import '../services/auth_service.dart';
+import 'nju_login_form.dart';
 
 enum AutomaticLoginFailureType {
   network,
   invalidCredentials,
   sliderFailed,
+  passwordRequired,
+  verificationCodeRequired,
   other,
 }
 
@@ -36,6 +40,7 @@ class WebLoginPage extends StatefulWidget {
     this.autoFillPassword,
     this.backgroundLogin = false,
     this.automaticLogin = true,
+    this.requestVerificationCode = false,
     this.embedded = false,
     this.onSession,
     this.onAutomaticLoginFailure,
@@ -55,6 +60,7 @@ class WebLoginPage extends StatefulWidget {
   /// When false, credentials are filled but slider handling and submission
   /// are left entirely to the user.
   final bool automaticLogin;
+  final bool requestVerificationCode;
 
   /// Builds only the WebView so it can run transparently inside the home page.
   final bool embedded;
@@ -78,40 +84,42 @@ class _WebLoginPageState extends State<WebLoginPage> {
   static const _maxAutomaticLoginInjections = 2;
 
   late final WebViewController _controller;
+  late final NjuLoginForm _loginForm;
 
   bool _initializing = true;
-  bool _checking = false;
+  int? _checkingDocument;
   bool _done = false;
   bool _autoFillDone = false;
   bool _autoFilling = false;
   bool _failureReported = false;
+  bool _verificationCodeMode = false;
+  bool _verificationCodeRequested = false;
+  bool _verificationCodePrompted = false;
+  bool _verificationCodeDialogOpen = false;
+  bool _followedPortal = false;
   late bool _showWebContent;
 
   int _progress = 0;
   String _status = '正在准备网页登录环境…';
   String _currentUrl = '';
-  String _lastCheckedUrl = '';
+  int _document = 0;
+  int? _preparingFormDocument;
+  int? _courseAppDocument;
   String? _automationSource;
   String? _trajectoryDataUrl;
   Timer? _automaticLoginTimeout;
   Timer? _automaticLoginStallTimer;
   Timer? _pageLoadTimeout;
+  Timer? _verificationCodeTimer;
   int _automaticLoginInjectionCount = 0;
 
-  String get _loginEntryUrl {
-    final service = Uri.encodeComponent(widget.schoolType.appShowUrl);
-    return '${AuthService.loginUrl}?service=$service';
-  }
+  Uri get _courseAppUri =>
+      Uri.parse(AuthService.courseAppUrl(widget.schoolType));
 
-  bool _isTargetArea(String url) {
-    return url.contains('ehall.nju.edu.cn') ||
-        url.contains('ehallapp.nju.edu.cn') ||
-        url.contains('/appShow') ||
-        url.contains('/sys/');
-  }
+  bool _isTargetArea(String url) =>
+      AuthService.isCourseAppUrl(url, widget.schoolType);
 
-  bool _isAuthPage(String url) =>
-      url.contains('authserver.nju.edu.cn/authserver/login');
+  bool _isAuthPage(String url) => NjuLoginForm.isAuthenticationPage(url);
 
   @override
   void initState() {
@@ -131,7 +139,7 @@ class _WebLoginPageState extends State<WebLoginPage> {
   }
 
   Future<void> _init() async {
-    if (widget.automaticLogin) {
+    if (widget.automaticLogin && widget.hasCredentials) {
       try {
         final assets = await Future.wait([
           rootBundle.loadString(_automationAsset),
@@ -150,6 +158,7 @@ class _WebLoginPageState extends State<WebLoginPage> {
       }
     }
 
+    if (!mounted) return;
     _controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..addJavaScriptChannel(
@@ -163,9 +172,12 @@ class _WebLoginPageState extends State<WebLoginPage> {
           },
           onPageStarted: (url) {
             if (!mounted) return;
+            _document++;
+            _verificationCodeTimer?.cancel();
             _startPageLoadTimeout();
             setState(() {
               _currentUrl = url;
+              _verificationCodeMode = false;
               if (_isAuthPage(url)) {
                 _status = '统一认证页面加载中…';
                 _autoFillDone = false;
@@ -178,19 +190,37 @@ class _WebLoginPageState extends State<WebLoginPage> {
               }
             });
           },
+          onUrlChange: (change) {
+            final url = change.url;
+            if (mounted &&
+                url != null &&
+                _courseAppDocument == _document &&
+                _isTargetArea(url)) {
+              unawaited(_tryCompleteFromCookies());
+            }
+          },
           onPageFinished: (url) async {
-            if (!mounted || _done) return;
+            final document = _document;
+            final current = await _controller.currentUrl();
+            if (!mounted || _done || document != _document || current == null) {
+              return;
+            }
+            final samePage = Uri.tryParse(current)?.removeFragment() ==
+                Uri.tryParse(url)?.removeFragment();
+            if (!samePage && !(_isTargetArea(current) && _isTargetArea(url))) {
+              return;
+            }
             _pageLoadTimeout?.cancel();
-            setState(() => _currentUrl = url);
+            setState(() => _currentUrl = current);
 
-            if (_isAuthPage(url)) {
-              if (widget.automaticLogin) {
-                await _injectAutoLogin();
-              } else {
-                await _fillCredentialsOnly();
-              }
-            } else if (_isTargetArea(url)) {
-              await _tryCompleteFromCookies(url);
+            if (_isAuthPage(current)) {
+              await _prepareAuthPage();
+            } else if (_isTargetArea(current)) {
+              _courseAppDocument = document;
+              await _tryCompleteFromCookies();
+            } else if (!_followedPortal && _isCoursePortal(current)) {
+              _followedPortal = true;
+              await _controller.loadRequest(_courseAppUri);
             }
           },
           onWebResourceError: (error) {
@@ -210,21 +240,196 @@ class _WebLoginPageState extends State<WebLoginPage> {
           },
         ),
       );
+    _loginForm = NjuLoginForm(_controller);
 
     if (mounted) setState(() => _initializing = false);
 
-    await Future<void>.delayed(const Duration(milliseconds: 100));
-    try {
-      await widget.authService.clearWebViewCookies().timeout(
-            const Duration(seconds: 3),
-          );
-    } catch (error) {
-      debugPrint('[WebLoginPage] Failed to clear WebView cookies: $error');
+    if (widget.automaticLogin) {
+      try {
+        await widget.authService.clearWebViewCookies().timeout(
+              const Duration(seconds: 3),
+            );
+      } catch (error) {
+        debugPrint('[WebLoginPage] Failed to clear WebView cookies: $error');
+      }
     }
 
     if (mounted) {
-      await _controller.loadRequest(Uri.parse(_loginEntryUrl));
+      await _controller.loadRequest(_courseAppUri);
     }
+  }
+
+  bool _isCoursePortal(String url) {
+    final uri = Uri.tryParse(url);
+    final portal = Uri.parse(widget.schoolType.appShowUrl);
+    return uri != null &&
+        uri.scheme == portal.scheme &&
+        uri.host == portal.host &&
+        uri.port == portal.port &&
+        uri.userInfo.isEmpty &&
+        uri.path == portal.path &&
+        uri.queryParameters['appId'] == portal.queryParameters['appId'];
+  }
+
+  bool _isCurrentAuthDocument(int document) =>
+      mounted && !_done && document == _document && _isAuthPage(_currentUrl);
+
+  Future<void> _prepareAuthPage() async {
+    final document = _document;
+    if (_preparingFormDocument == document) return;
+    _preparingFormDocument = document;
+
+    for (var attempt = 0; attempt < 10; attempt++) {
+      if (!_isCurrentAuthDocument(document) || _failureReported) return;
+      NjuLoginFormType mode;
+      try {
+        mode = await _loginForm.detect();
+      } catch (_) {
+        mode = NjuLoginFormType.unavailable;
+      }
+      if (!_isCurrentAuthDocument(document) || _failureReported) return;
+      switch (mode) {
+        case NjuLoginFormType.password:
+          if (widget.automaticLogin) {
+            await _injectAutoLogin();
+          } else {
+            await _fillCredentialsOnly();
+          }
+          return;
+        case NjuLoginFormType.verificationCode:
+          await _prepareVerificationCodeLogin(document);
+          return;
+        case NjuLoginFormType.unavailable:
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+    }
+
+    if (!_isCurrentAuthDocument(document) || _failureReported) return;
+    setState(() {
+      _status = '请在学校页面选择登录方式。';
+      _showWebContent = true;
+    });
+    _reportAutomaticLoginFailure(const AutomaticLoginFailure(
+      AutomaticLoginFailureType.other,
+      '未检测到可用的学校登录表单。',
+    ));
+  }
+
+  Future<void> _prepareVerificationCodeLogin(int document) async {
+    if (widget.automaticLogin && widget.onAutomaticLoginFailure != null) {
+      _reportAutomaticLoginFailure(const AutomaticLoginFailure(
+        AutomaticLoginFailureType.verificationCodeRequired,
+      ));
+      return;
+    }
+
+    setState(() {
+      _verificationCodeMode = widget.requestVerificationCode;
+      _showWebContent = true;
+      _status = '请获取短信验证码，并在学校页面完成安全验证。';
+    });
+    final requestCode =
+        widget.requestVerificationCode && !_verificationCodeRequested;
+    if (requestCode) _verificationCodeRequested = true;
+    try {
+      final requested = await _loginForm.prepareVerificationCode(
+        username: widget.autoFillUsername?.trim() ?? '',
+        requestCode: requestCode,
+      );
+      if (requested && _isCurrentAuthDocument(document)) {
+        setState(() => _status = '请完成学校页面上的安全验证。收到短信后即可填写验证码。');
+      }
+    } catch (_) {
+      // The official form remains available if it changed during autofill.
+    }
+    if (_verificationCodeMode &&
+        _isCurrentAuthDocument(document) &&
+        !_verificationCodePrompted) {
+      _watchForVerificationCode(document, 120);
+    }
+  }
+
+  void _watchForVerificationCode(int document, int remaining) {
+    _verificationCodeTimer?.cancel();
+    if (remaining == 0) return;
+    _verificationCodeTimer = Timer(const Duration(seconds: 1), () async {
+      if (!_isCurrentAuthDocument(document) || _verificationCodePrompted) {
+        return;
+      }
+      var sent = false;
+      try {
+        sent = await _loginForm.isVerificationCodeSent();
+      } catch (_) {}
+      if (!mounted ||
+          !_isCurrentAuthDocument(document) ||
+          _verificationCodePrompted) {
+        return;
+      }
+      if (sent && ModalRoute.of(context)?.isCurrent == true) {
+        await _showVerificationCodeDialog();
+      } else {
+        _watchForVerificationCode(document, remaining - 1);
+      }
+    });
+  }
+
+  Future<void> _showVerificationCodeDialog() async {
+    if (!_verificationCodeMode || _verificationCodeDialogOpen || _done) return;
+    _verificationCodePrompted = true;
+    _verificationCodeDialogOpen = true;
+    final document = _document;
+    var value = '';
+    String? code;
+    try {
+      code = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('填写短信验证码'),
+            content: TextField(
+              autofocus: true,
+              autofillHints: const [AutofillHints.oneTimeCode],
+              keyboardType: TextInputType.number,
+              textInputAction: TextInputAction.done,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              maxLength: 10,
+              decoration: const InputDecoration(
+                labelText: '短信验证码',
+                counterText: '',
+              ),
+              onChanged: (text) => setDialogState(() => value = text),
+              onSubmitted: (text) {
+                if (text.isNotEmpty) Navigator.of(dialogContext).pop(text);
+              },
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: value.isEmpty
+                    ? null
+                    : () => Navigator.of(dialogContext).pop(value),
+                child: const Text('登录'),
+              ),
+            ],
+          ),
+        ),
+      );
+    } finally {
+      _verificationCodeDialogOpen = false;
+    }
+
+    if (code == null || !_isCurrentAuthDocument(document)) return;
+    setState(() => _status = '正在提交短信验证码…');
+    var submitted = false;
+    try {
+      submitted = await _loginForm.submitVerificationCode(code);
+    } catch (_) {}
+    if (!_isCurrentAuthDocument(document)) return;
+    setState(() =>
+        _status = submitted ? '已提交短信验证码，请留意学校页面的登录结果。' : '请在学校页面填写短信验证码并登录。');
   }
 
   Future<void> _injectAutoLogin() async {
@@ -238,6 +443,9 @@ class _WebLoginPageState extends State<WebLoginPage> {
           _showWebContent = true;
         });
       }
+      _reportAutomaticLoginFailure(const AutomaticLoginFailure(
+        AutomaticLoginFailureType.passwordRequired,
+      ));
       return;
     }
 
@@ -648,7 +856,8 @@ class _WebLoginPageState extends State<WebLoginPage> {
       );
       _autoFillDone = false;
       _autoFilling = false;
-      unawaited(_injectAutoLogin());
+      _preparingFormDocument = null;
+      unawaited(_prepareAuthPage());
     });
   }
 
@@ -664,52 +873,70 @@ class _WebLoginPageState extends State<WebLoginPage> {
     await _controller.runJavaScript(script);
   }
 
-  Future<void> _tryCompleteFromCookies(String url) async {
-    if (_done || _checking || _lastCheckedUrl == url) return;
-    _lastCheckedUrl = url;
-    _checking = true;
+  Future<void> _tryCompleteFromCookies({bool manual = false}) async {
+    final document = _document;
+    if (_done || _checkingDocument == document || _failureReported) return;
+    _checkingDocument = document;
     try {
-      final session = await widget.authService.readSessionFromWebView(
-        schoolType: widget.schoolType,
-        usernameHint: widget.usernameHint,
-      );
-      if (!mounted || _done) return;
-      if (session != null) {
-        _done = true;
-        _finishWithSession(session);
-      } else {
-        setState(() => _status = '登录成功，正在等待课表系统会话建立…');
+      for (var attempt = 0; attempt < 8; attempt++) {
+        if (!_canCheckSession(document)) return;
+        final url = await _controller.currentUrl();
+        if (!_canCheckSession(document)) return;
+        if (url == null || !_isTargetArea(url)) {
+          if (manual) {
+            if (url != null && _isCoursePortal(url)) {
+              await _controller.loadRequest(_courseAppUri);
+            } else {
+              setState(() => _status = '请先完成学校登录，等待页面进入课表系统。');
+            }
+          }
+          return;
+        }
+        if (_courseAppDocument != document) return;
+
+        final session = await widget.authService.readSessionFromWebView(
+          schoolType: widget.schoolType,
+          usernameHint: widget.usernameHint,
+          pageUrl: url,
+        );
+        if (!_canCheckSession(document)) return;
+        if (session != null) {
+          final destination = await _controller.currentUrl();
+          if (!_canCheckSession(document)) return;
+          if (destination == null || !_isTargetArea(destination)) return;
+          await widget.authService.saveSession(session);
+          if (!_canCheckSession(document)) return;
+          _done = true;
+          _finishWithSession(session);
+          return;
+        }
+        if (attempt == 0) {
+          setState(() => _status = '已进入课表系统，正在等待登录会话建立…');
+        }
+        if (attempt < 7) {
+          await Future<void>.delayed(const Duration(milliseconds: 750));
+        }
+      }
+      if (_canCheckSession(document)) {
+        setState(() => _status = '未读到课表系统的登录会话，可点击检查登录状态重试。');
+      }
+    } catch (_) {
+      if (_canCheckSession(document)) {
+        setState(() => _status = '读取登录状态失败，可点击检查登录状态重试。');
       }
     } finally {
-      _checking = false;
+      if (_checkingDocument == document) _checkingDocument = null;
     }
   }
 
-  Future<void> _manualComplete() async {
-    if (_done || _checking) return;
-    setState(() => _status = '正在检查登录状态…');
-    _checking = true;
-    try {
-      final session = await widget.authService.readSessionFromWebView(
-        schoolType: widget.schoolType,
-        usernameHint: widget.usernameHint,
-      );
-      if (!mounted) return;
-      if (session == null) {
-        setState(() => _status = '尚未检测到有效登录状态，请先完成登录。');
-        return;
-      }
-      _done = true;
-      _finishWithSession(session);
-    } finally {
-      _checking = false;
-    }
-  }
+  bool _canCheckSession(int document) =>
+      mounted && !_done && !_failureReported && document == _document;
 
   void _finishWithSession(SessionInfo session) {
     _automaticLoginTimeout?.cancel();
     _automaticLoginStallTimer?.cancel();
     _pageLoadTimeout?.cancel();
+    _verificationCodeTimer?.cancel();
     final callback = widget.onSession;
     if (callback != null) {
       callback(session);
@@ -723,6 +950,7 @@ class _WebLoginPageState extends State<WebLoginPage> {
     _automaticLoginTimeout?.cancel();
     _automaticLoginStallTimer?.cancel();
     _pageLoadTimeout?.cancel();
+    _verificationCodeTimer?.cancel();
     super.dispose();
   }
 
@@ -738,6 +966,12 @@ class _WebLoginPageState extends State<WebLoginPage> {
       appBar: AppBar(
         title: Text('${widget.schoolType.shortLabel}网页登录'),
         actions: [
+          if (_verificationCodeMode)
+            IconButton(
+              tooltip: '填写短信验证码',
+              onPressed: _showVerificationCodeDialog,
+              icon: const Icon(Icons.sms_outlined),
+            ),
           IconButton(
             tooltip: '刷新页面',
             onPressed: _initializing ? null : _controller.reload,
@@ -745,7 +979,9 @@ class _WebLoginPageState extends State<WebLoginPage> {
           ),
           IconButton(
             tooltip: '检查登录状态',
-            onPressed: _initializing ? null : _manualComplete,
+            onPressed: _initializing
+                ? null
+                : () => _tryCompleteFromCookies(manual: true),
             icon: const Icon(Icons.check_circle_outline),
           ),
         ],

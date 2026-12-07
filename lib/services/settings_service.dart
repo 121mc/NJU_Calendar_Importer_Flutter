@@ -79,6 +79,4 @@ class AutoLoginSettings {
 
   final String username;
   final String password;
-
-  bool get hasCredentials => username.isNotEmpty && password.isNotEmpty;
 }

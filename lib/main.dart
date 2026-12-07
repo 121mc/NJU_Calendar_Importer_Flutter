@@ -373,11 +373,6 @@ class _HomePageState extends State<HomePage> {
     await _loadAutoLoginSettings();
     if (!mounted) return;
 
-    if (!_autoLoginSettings.hasCredentials) {
-      _showSnackBar('自动拉取学期信息失败，请先配置登录信息。');
-      return;
-    }
-
     final schoolType = SchoolType.fromStudentId(_autoLoginSettings.username);
     if (schoolType == null) {
       _showSnackBar('自动拉取学期信息失败，请检查保存的学号。');
@@ -400,9 +395,10 @@ class _HomePageState extends State<HomePage> {
     }
 
     await _loadAutoLoginSettings();
+    if (!mounted || _loggingIn) return;
 
-    if (!_autoLoginSettings.hasCredentials) {
-      _showSnackBar('请先配置正确的学号和密码。');
+    if (_autoLoginSettings.username.isEmpty) {
+      _showSnackBar('请先配置学号。');
       await _openSettingsDialog();
       return;
     }
@@ -467,29 +463,39 @@ class _HomePageState extends State<HomePage> {
 
     late final String title;
     late final String message;
-    late final bool offersManualLogin;
+    late final String? loginAction;
     switch (failure.type) {
       case AutomaticLoginFailureType.network:
         title = '无法连接至学校网页';
         message = '请检查网络连接。';
-        offersManualLogin = false;
+        loginAction = null;
         break;
       case AutomaticLoginFailureType.invalidCredentials:
         title = '账号或密码有误';
         message = '滑动验证码已通过，但未能完成登录。请检查保存的学号和密码。';
-        offersManualLogin = false;
+        loginAction = null;
         break;
       case AutomaticLoginFailureType.sliderFailed:
         title = '自动登录失败';
         message = '连续两次滑动验证码均未通过，请改用手动登录。';
-        offersManualLogin = true;
+        loginAction = '手动登录';
+        break;
+      case AutomaticLoginFailureType.passwordRequired:
+        title = '需要输入统一认证密码';
+        message = '当前页面使用密码登录。请到学校页面输入密码。';
+        loginAction = '手动登录';
+        break;
+      case AutomaticLoginFailureType.verificationCodeRequired:
+        title = '需要短信验证码';
+        message = '学校当前要求使用学号和短信验证码登录。继续后将自动填写学号并点击获取验证码，请在学校页面完成安全验证。';
+        loginAction = '继续验证码登录';
         break;
       case AutomaticLoginFailureType.other:
         title = '自动登录失败';
         message = failure.detail.trim().isEmpty
             ? '多次尝试后仍未能完成统一身份认证。'
             : '多次尝试后仍未能完成统一身份认证。\n\n${failure.detail}';
-        offersManualLogin = true;
+        loginAction = '手动登录';
         break;
     }
 
@@ -516,8 +522,8 @@ class _HomePageState extends State<HomePage> {
                   const SizedBox(height: 20),
                   FilledButton(
                     onPressed: () =>
-                        Navigator.of(dialogContext).pop(offersManualLogin),
-                    child: Text(offersManualLogin ? '手动登录' : '知道了'),
+                        Navigator.of(dialogContext).pop(loginAction != null),
+                    child: Text(loginAction ?? '知道了'),
                   ),
                 ],
               ),
@@ -527,11 +533,15 @@ class _HomePageState extends State<HomePage> {
         false;
 
     if (openManualLogin && mounted) {
-      await _openManualWebLogin();
+      await _openManualWebLogin(
+        requestVerificationCode:
+            failure.type == AutomaticLoginFailureType.verificationCodeRequired,
+      );
     }
   }
 
-  Future<void> _openManualWebLogin() async {
+  Future<void> _openManualWebLogin(
+      {required bool requestVerificationCode}) async {
     final session = await Navigator.of(context).push<SessionInfo>(
       MaterialPageRoute(
         builder: (_) => WebLoginPage(
@@ -541,6 +551,7 @@ class _HomePageState extends State<HomePage> {
           autoFillUsername: _autoLoginSettings.username,
           autoFillPassword: _autoLoginSettings.password,
           automaticLogin: false,
+          requestVerificationCode: requestVerificationCode,
         ),
       ),
     );

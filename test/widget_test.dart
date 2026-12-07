@@ -8,6 +8,7 @@ import 'package:nju_calendar_importer_flutter/models/login_models.dart';
 import 'package:nju_calendar_importer_flutter/models/nju_course.dart';
 import 'package:nju_calendar_importer_flutter/models/nju_semester.dart';
 import 'package:nju_calendar_importer_flutter/models/school_type.dart';
+import 'package:nju_calendar_importer_flutter/pages/nju_login_form.dart';
 import 'package:nju_calendar_importer_flutter/pages/web_login_page.dart';
 import 'package:nju_calendar_importer_flutter/services/auth_service.dart';
 import 'package:nju_calendar_importer_flutter/services/calendar_sync_service.dart';
@@ -16,6 +17,7 @@ import 'package:nju_calendar_importer_flutter/services/settings_service.dart';
 import 'package:nju_calendar_importer_flutter/services/storage_service.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:webview_flutter/webview_flutter.dart' show WebViewController;
 // ignore: depend_on_referenced_packages
 import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
 
@@ -137,11 +139,16 @@ class WidgetFakeCalendarPlatform extends DeviceCalendarPlusPlatform
 }
 
 class WidgetFakeAuthService extends AuthService {
-  WidgetFakeAuthService({this.restoredSession}) : super(StorageService());
+  WidgetFakeAuthService(
+      {this.restoredSession, this.capturedSessions = const []})
+      : super(StorageService());
 
   final SessionInfo? restoredSession;
+  final List<SessionInfo?> capturedSessions;
   var clearSessionCalls = 0;
   var clearWebViewCookiesCalls = 0;
+  var cookieReads = 0;
+  SessionInfo? savedSession;
 
   @override
   Future<SessionInfo?> restoreSession() async => restoredSession;
@@ -155,6 +162,19 @@ class WidgetFakeAuthService extends AuthService {
   Future<void> clearWebViewCookies() async {
     clearWebViewCookiesCalls += 1;
   }
+
+  @override
+  Future<SessionInfo?> readSessionFromWebView({
+    required SchoolType schoolType,
+    String? usernameHint,
+    String? pageUrl,
+  }) async {
+    final index = cookieReads++;
+    return index < capturedSessions.length ? capturedSessions[index] : null;
+  }
+
+  @override
+  Future<void> saveSession(SessionInfo session) async => savedSession = session;
 }
 
 class WidgetFakeSettingsService extends SettingsService {
@@ -311,6 +331,8 @@ class WidgetFakePlatformNavigationDelegate extends PlatformNavigationDelegate {
   WidgetFakePlatformNavigationDelegate(super.params) : super.implementation();
 
   PageEventCallback? onPageFinished;
+  PageEventCallback? onPageStarted;
+  UrlChangeCallback? onUrlChange;
 
   @override
   Future<void> setOnNavigationRequest(
@@ -318,7 +340,9 @@ class WidgetFakePlatformNavigationDelegate extends PlatformNavigationDelegate {
   ) async {}
 
   @override
-  Future<void> setOnPageStarted(PageEventCallback onPageStarted) async {}
+  Future<void> setOnPageStarted(PageEventCallback callback) async {
+    onPageStarted = callback;
+  }
 
   @override
   Future<void> setOnPageFinished(PageEventCallback onPageFinished) async {
@@ -327,6 +351,11 @@ class WidgetFakePlatformNavigationDelegate extends PlatformNavigationDelegate {
 
   @override
   Future<void> setOnProgress(ProgressCallback onProgress) async {}
+
+  @override
+  Future<void> setOnUrlChange(UrlChangeCallback callback) async {
+    onUrlChange = callback;
+  }
 
   @override
   Future<void> setOnWebResourceError(
@@ -338,8 +367,11 @@ class WidgetFakePlatformWebViewController extends PlatformWebViewController {
   WidgetFakePlatformWebViewController(super.params) : super.implementation();
 
   final scripts = <String>[];
+  final requests = <Uri>[];
   JavaScriptChannelParams? javaScriptChannel;
-  Object javaScriptResult = false;
+  Object Function(String)? javaScriptResult;
+  String? url;
+  WidgetFakePlatformNavigationDelegate? navigation;
 
   @override
   Future<void> setJavaScriptMode(JavaScriptMode javaScriptMode) async {}
@@ -359,19 +391,34 @@ class WidgetFakePlatformWebViewController extends PlatformWebViewController {
   @override
   Future<Object> runJavaScriptReturningResult(String javaScript) async {
     scripts.add(javaScript);
-    return javaScriptResult;
+    return javaScriptResult?.call(javaScript) ?? false;
   }
 
   @override
   Future<void> setPlatformNavigationDelegate(
     PlatformNavigationDelegate handler,
-  ) async {}
+  ) async {
+    navigation = handler as WidgetFakePlatformNavigationDelegate;
+  }
 
   @override
-  Future<void> loadRequest(LoadRequestParams params) async {}
+  Future<void> loadRequest(LoadRequestParams params) async {
+    requests.add(params.uri);
+    url = params.uri.toString();
+  }
+
+  @override
+  Future<String?> currentUrl() async => url;
 
   @override
   Future<void> reload() async {}
+
+  void navigate(String destination, {bool finish = true}) {
+    url = destination;
+    navigation!.onPageStarted?.call(destination);
+    navigation!.onUrlChange?.call(UrlChange(url: destination));
+    if (finish) navigation!.onPageFinished?.call(destination);
+  }
 }
 
 class WidgetFakePlatformWebViewWidget extends PlatformWebViewWidget {
@@ -473,7 +520,13 @@ ScheduleBundle _emptyBundleFor(NjuSemester semester) {
   );
 }
 
-Future<WebLoginPage> _startBackgroundLogin(WidgetTester tester) async {
+Future<WebLoginPage> _startBackgroundLogin(
+  WidgetTester tester, {
+  WidgetFakeAuthService? auth,
+  WidgetFakeScheduleService? schedule,
+  AutoLoginSettings settings =
+      const AutoLoginSettings(username: '123456789', password: 'password'),
+}) async {
   SharedPreferences.setMockInitialValues({
     'privacy_policy_accepted_20260917': true,
   });
@@ -482,12 +535,11 @@ Future<WebLoginPage> _startBackgroundLogin(WidgetTester tester) async {
   await tester.pumpWidget(
     MaterialApp(
       home: HomePage(
-        authService: WidgetFakeAuthService(),
-        scheduleService: WidgetFakeScheduleService(options: _semesterOptions()),
+        authService: auth ?? WidgetFakeAuthService(),
+        scheduleService:
+            schedule ?? WidgetFakeScheduleService(options: _semesterOptions()),
         calendarSyncService: WidgetFakeCalendarSyncService(),
-        settingsService: WidgetFakeSettingsService(
-          const AutoLoginSettings(username: '123456789', password: 'password'),
-        ),
+        settingsService: WidgetFakeSettingsService(settings),
       ),
     ),
   );
@@ -1226,6 +1278,115 @@ void main() {
     expect(find.text('请检查网络连接。'), findsOneWidget);
     expect(find.widgetWithText(FilledButton, '知道了'), findsOneWidget);
     expect(find.text('手动登录'), findsNothing);
+  });
+
+  test('only the matching official paths can drive authentication', () {
+    final courseUrl = AuthService.courseAppUrl(SchoolType.undergrad);
+    final authUrl =
+        '${AuthService.loginUrl}?service=${Uri.encodeComponent(courseUrl)}';
+    expect(NjuLoginForm.isAuthenticationPage(authUrl), isTrue);
+    expect(AuthService.isCourseAppUrl(authUrl, SchoolType.undergrad), isFalse);
+    expect(AuthService.isCourseAppUrl('about:blank', SchoolType.undergrad),
+        isFalse);
+    expect(AuthService.isCourseAppUrl(courseUrl, SchoolType.undergrad), isTrue);
+    expect(AuthService.isCourseAppUrl(courseUrl, SchoolType.graduate), isFalse);
+    expect(
+        NjuLoginForm.isAuthenticationPage('https://example.com/?url=$authUrl'),
+        isFalse);
+  });
+
+  test('the verification form distinguishes password and SMS responses',
+      () async {
+    final platform = WidgetFakeWebViewPlatform();
+    WebViewPlatform.instance = platform;
+    final form = NjuLoginForm(WebViewController());
+    platform.controller!.javaScriptResult = (_) => '"verificationCode"';
+    expect(await form.detect(), NjuLoginFormType.verificationCode);
+    platform.controller!.javaScriptResult = (_) => 'password';
+    expect(await form.detect(), NjuLoginFormType.password);
+  });
+
+  testWidgets('SMS login requests one code and returns to the semester picker',
+      (tester) async {
+    final verifiedSession = _undergradSession();
+    final auth =
+        WidgetFakeAuthService(capturedSessions: [null, verifiedSession]);
+    final schedule = WidgetFakeScheduleService(options: _semesterOptions());
+    final background = await _startBackgroundLogin(
+      tester,
+      auth: auth,
+      schedule: schedule,
+      settings: const AutoLoginSettings(username: '123456789'),
+    );
+    background.onAutomaticLoginFailure!.call(const AutomaticLoginFailure(
+      AutomaticLoginFailureType.verificationCodeRequired,
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('需要短信验证码'), findsOneWidget);
+    await tester.tap(find.text('继续验证码登录'));
+    await tester.pumpAndSettle();
+
+    final platform = WebViewPlatform.instance as WidgetFakeWebViewPlatform;
+    final controller = platform.controller!;
+    final courseUrl = AuthService.courseAppUrl(SchoolType.undergrad);
+    final authUrl =
+        '${AuthService.loginUrl}?service=${Uri.encodeComponent(courseUrl)}';
+    expect(controller.requests.single.toString(), courseUrl);
+    var codeSent = false;
+    controller.javaScriptResult = (script) {
+      if (script.contains("return 'verificationCode';")) {
+        return 'verificationCode';
+      }
+      if (script.contains('request.click()')) {
+        return script.contains('const shouldRequest = true;')
+            ? 'requested'
+            : 'ready';
+      }
+      if (script.contains("? 'sent'")) return codeSent ? 'sent' : 'unavailable';
+      if (script.contains('submit.click()')) return 'submitted';
+      throw StateError('Unexpected JavaScript');
+    };
+
+    controller.navigate(authUrl);
+    await tester.pump();
+    expect(find.byType(TextField), findsNothing);
+    controller.navigate(authUrl);
+    await tester.pump();
+    expect(
+        controller.scripts.where((script) =>
+            script.contains('const shouldRequest = true;') &&
+            script.contains('const username = "123456789";')),
+        hasLength(1));
+    codeSent = true;
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '123456');
+    await tester.pump();
+    await tester.tap(find.widgetWithText(FilledButton, '登录'));
+    await tester.pumpAndSettle();
+    expect(
+        controller.scripts.where((script) =>
+            script.contains('setValue(input, "123456");') &&
+            script.contains('submit.click()')),
+        hasLength(1));
+
+    controller.navigate(SchoolType.undergrad.appShowUrl);
+    await tester.pump();
+    expect(controller.requests.last.toString(), courseUrl);
+    controller.navigate('$courseUrl#schedule', finish: false);
+    await tester.pump();
+    expect(auth.cookieReads, 0);
+    controller.navigation!.onPageFinished!.call(courseUrl);
+    await tester.pump();
+    expect(auth.cookieReads, 1);
+    expect(auth.savedSession, isNull);
+    await tester.pump(const Duration(milliseconds: 750));
+    await tester.pumpAndSettle();
+    expect(auth.cookieReads, 2);
+    expect(auth.savedSession, verifiedSession);
+    expect(find.byType(WebLoginPage), findsNothing);
+    expect(schedule.optionFetchCalls, 1);
+    expect(find.text('拉取所选学期课表'), findsOneWidget);
   });
 
   testWidgets('post-slider login failure shows credential error', (
