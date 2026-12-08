@@ -725,7 +725,7 @@ void main() {
     );
   });
 
-  test('applies undergrad cancellations and reschedules to single sessions',
+  test('applies undergrad cancellations, makeup classes and reschedules',
       () async {
     const adjustmentInfo = '【调课】(第1周 周一 1-2节 原教室) 临时调整教室为(新教室),'
         '【调课】(第1周 周一 1-2节 PX2207815,LS2409001) 临时调整教师为(新教师),'
@@ -733,6 +733,7 @@ void main() {
         '【停课】(第2周 周一 1-2节) 发生临时停课,'
         '【调课】(第3周 周一 1-2节 备用教室) 临时调整教室为(补课教室待确认),'
         '【停课】(第9周 周一 1-2节) 发生临时停课,'
+        '【补课】(第16周 周四 7-8节) 有补课，上课教师为（李重）,上课教室为（费A-318）,'
         '【调课】(第5周 周一 1-2节) 临时调整时间为(第5周 周二 3-4节)';
     final scheduleRows = <Map<String, dynamic>>[
       {
@@ -815,13 +816,14 @@ void main() {
     );
 
     final course = bundle.courses.single;
+    expect(course.addedClasses, hasLength(1));
     expect(course.cancelledClasses, hasLength(3));
     expect(course.rescheduledClasses, hasLength(4));
     expect(course.unparsedScheduleChanges, hasLength(1));
     expect(course.unparsedScheduleChanges.single, contains('临时调整时间为'));
     expect(course.details.teacher, '张老师');
 
-    expect(course.sessions, hasLength(2));
+    expect(course.sessions, hasLength(3));
     expect(
       course.sessions.any((event) => event.start == DateTime(2026, 9, 14, 8)),
       isFalse,
@@ -850,7 +852,13 @@ void main() {
           .description,
       contains('import_key='),
     );
-    expect(bundle.events, hasLength(2));
+    final makeup = course.sessions.singleWhere(
+      (event) => event.start == DateTime(2026, 12, 24, 16, 10),
+    );
+    expect(makeup.end, DateTime(2026, 12, 24, 18));
+    expect(makeup.location, '费A-318');
+    expect(makeup.description, contains('本次授课教师：李重'));
+    expect(bundle.events, hasLength(3));
   });
 
   test('keeps schedule changes isolated between classes of one course',

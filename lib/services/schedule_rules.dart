@@ -73,8 +73,8 @@ List<NjuScheduleChange> parseScheduleChanges(Iterable<String> texts) {
   final slot =
       RegExp(r'第\s*(\d+)\s*周\s*周([一二三四五六日天])\s*(\d+)\s*[-–—~～]\s*(\d+)\s*节');
   for (final text in texts.toSet()) {
-    for (final part in text.split(RegExp(r'(?=【(?:停课|加课|调课)】)'))) {
-      if (!RegExp(r'^【(?:停课|加课|调课)】').hasMatch(part)) continue;
+    for (final part in text.split(RegExp(r'(?=【(?:停课|补课|调课)】)'))) {
+      if (!RegExp(r'^【(?:停课|补课|调课)】').hasMatch(part)) continue;
       if (!seen.add(part.trim().replaceAll(RegExp(r'[,，]+$'), ''))) continue;
       final slots = slot.allMatches(part).toList();
       if (slots.isEmpty) throw FormatException('无法识别调课时间：$part');
@@ -95,7 +95,7 @@ List<NjuScheduleChange> parseScheduleChanges(Iterable<String> texts) {
             weekday: day,
             startSection: first,
             endSection: last));
-      } else if (part.startsWith('【加课】')) {
+      } else if (part.startsWith('【补课】')) {
         result.add(NjuAddedClass(
             rawText: part,
             week: week,
@@ -206,7 +206,7 @@ List<NjuCourseEvent> applyScheduleRules(
   for (final c in changes.whereType<NjuAddedClass>()) {
     final template =
         addedClassTemplate ?? (sessions.isEmpty ? null : sessions.first);
-    if (template == null) throw const FormatException('加课缺少课程模板');
+    if (template == null) throw const FormatException('补课缺少课程模板');
     final d = date(c.week!, c.weekday!);
     final event = reviseEvent(template,
         start: at(d, sectionStarts[c.startSection! - 1]),

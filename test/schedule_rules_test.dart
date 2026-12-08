@@ -26,7 +26,7 @@ void main() {
         contains('import_key=${result.single.importKey}'));
   });
   test('add-only course uses supplied metadata template', () {
-    final changes = parseScheduleChanges(['【加课】(第1周 周一 1-2节)']);
+    final changes = parseScheduleChanges(['【补课】(第1周 周一 1-2节)']);
     final result = applyScheduleRules([], anchor, changes, holidays,
         addedClassTemplate: event(7));
     expect(result.single.start.day, 7);
@@ -49,7 +49,7 @@ void main() {
   });
   test('added class survives holiday and makeup day', () {
     for (final day in ['一', '六']) {
-      final changes = parseScheduleChanges(['【加课】(第1周 周$day 1-2节)']);
+      final changes = parseScheduleChanges(['【补课】(第1周 周$day 1-2节)']);
       final result = applyScheduleRules([event(8)], anchor, changes, holidays);
       expect(result.length, 2);
     }

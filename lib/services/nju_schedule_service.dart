@@ -395,7 +395,7 @@ class NjuScheduleService {
         ])
           ..._scalarTexts(row)
               .map(_normalizeOtherInfo)
-              .where((text) => RegExp(r'【(?:停课|加课|调课)】').hasMatch(text)),
+              .where((text) => RegExp(r'【(?:停课|补课|调课)】').hasMatch(text)),
       ]);
       courses.add(
         NjuCourse(
@@ -690,7 +690,7 @@ class NjuScheduleService {
       for (final scalarText in _scalarTexts(row)) {
         final normalized = _normalizeOtherInfo(scalarText);
         final looksLikeScheduleChange = RegExp(
-          r'【\s*(?:停课|调课|加课)\s*】|'
+          r'【\s*(?:停课|调课|补课)\s*】|'
           r'【[^】]+】\s*[（(]\s*第\d+周\s+周|发生临时|临时调整',
         ).hasMatch(normalized);
         if (!looksLikeScheduleChange) continue;
@@ -708,6 +708,7 @@ class NjuScheduleService {
     final unparsedTexts = <String>[];
 
     for (final rawText in rawEvents) {
+      if (rawText.startsWith('【补课】')) continue;
       final change = _parseUndergradScheduleChange(rawText);
       switch (change) {
         case NjuCancelledClass cancelled:
