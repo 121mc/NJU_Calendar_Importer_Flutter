@@ -39,6 +39,7 @@ NjuCourseEvent reviseEvent(NjuCourseEvent e,
     DateTime? end,
     String? location,
     String? teacher,
+    String teacherLabel = '教师',
     DateTime? holidayOriginalDate}) {
   start ??= e.start;
   end ??= e.end;
@@ -55,7 +56,16 @@ NjuCourseEvent reviseEvent(NjuCourseEvent e,
       '\n调休：原${holidayOriginalDate.year}年${holidayOriginalDate.month}月${holidayOriginalDate.day}日的课程\n',
     );
   }
-  if (teacher != null) description = '$description\n本次授课教师：$teacher';
+  if (teacher != null) {
+    final teacherField = RegExp(
+      r'^教师：[\s\S]*?(?=\n班级：)|^教师：[^\n]*$',
+      multiLine: true,
+    );
+    final replacement = '$teacherLabel：$teacher';
+    description = teacherField.hasMatch(description)
+        ? description.replaceFirst(teacherField, replacement)
+        : '$description\n$replacement';
+  }
   return NjuCourseEvent(
       title: e.title,
       start: start,
@@ -67,79 +77,184 @@ NjuCourseEvent reviseEvent(NjuCourseEvent e,
       kind: e.kind);
 }
 
+final _scheduleTag = RegExp(r'^【\s*([^】\r\n]+?)\s*】');
+final _scheduleTokens = RegExp(r'【[^】\r\n]+】|[()（）]');
+final _slot = RegExp(
+  r'^第\s*(\d+)\s*周\s*周([一二三四五六日天])\s*(\d+)\s*[-–—~～至]\s*(\d+)\s*节',
+);
+final _target = RegExp(r'^(?:临时调整|上课)?(时间|教室|教师)\s*为\s*');
+final _targetSeparator = RegExp(r'^[\s,，、;；。]+');
+final _trailingSeparator = RegExp(r'[,，、;；\s]+$');
+
+Iterable<String> _scheduleEntries(String text) sync* {
+  int? start;
+  var depth = 0;
+  for (final match in _scheduleTokens.allMatches(text)) {
+    final token = match[0]!;
+    if (token.startsWith('【') && depth == 0) {
+      if (start != null) {
+        yield text
+            .substring(start, match.start)
+            .replaceFirst(_trailingSeparator, '');
+      }
+      start = match.start;
+    } else if (start != null && (token == '(' || token == '（')) {
+      depth++;
+    } else if (depth > 0 && (token == ')' || token == '）')) {
+      depth--;
+    }
+  }
+  if (start != null) {
+    yield text.substring(start).replaceFirst(_trailingSeparator, '');
+  }
+}
+
+({String value, String tail}) _readScheduleGroup(String text, String rawText) {
+  if (text.startsWith('(') || text.startsWith('（')) {
+    var depth = 1;
+    for (var i = 1; i < text.length; i++) {
+      switch (text[i]) {
+        case '(' || '（':
+          depth++;
+        case ')' || '）':
+          depth--;
+          if (depth == 0) {
+            return (
+              value: text.substring(1, i).trim(),
+              tail: text.substring(i + 1).trim()
+            );
+          }
+      }
+    }
+  }
+  throw FormatException('无法识别调课信息：$rawText');
+}
+
+({int week, int weekday, int first, int last}) _readScheduleSlot(
+  RegExpMatch match,
+  String rawText,
+) {
+  final week = int.parse(match[1]!);
+  final weekday = '一二三四五六日'.indexOf(match[2]!.replaceAll('天', '日')) + 1;
+  final first = int.parse(match[3]!);
+  final last = int.parse(match[4]!);
+  if (week < 1 || first < 1 || last < first || last > sectionEnds.length) {
+    throw FormatException('无效调课节次：$rawText');
+  }
+  return (week: week, weekday: weekday, first: first, last: last);
+}
+
+Map<String, String> _readScheduleTargets(String text, String rawText) {
+  final targets = <String, String>{};
+  var remaining = text.replaceFirst(_targetSeparator, '');
+  while (remaining.isNotEmpty) {
+    final match = _target.firstMatch(remaining);
+    if (match == null) throw FormatException('无法识别调课信息：$rawText');
+    final kind = match[1]!;
+    final group = _readScheduleGroup(remaining.substring(match.end), rawText);
+    if (group.value.isEmpty || targets.containsKey(kind)) {
+      throw FormatException('无效调课目标：$rawText');
+    }
+    targets[kind] = group.value;
+    remaining = group.tail.replaceFirst(_targetSeparator, '');
+  }
+  return targets;
+}
+
 List<NjuScheduleChange> parseScheduleChanges(Iterable<String> texts) {
   final result = <NjuScheduleChange>[];
   final seen = <String>{};
-  final slot =
-      RegExp(r'第\s*(\d+)\s*周\s*周([一二三四五六日天])\s*(\d+)\s*[-–—~～]\s*(\d+)\s*节');
   for (final text in texts.toSet()) {
-    for (final part in text.split(RegExp(r'(?=【(?:停课|补课|调课)】)'))) {
-      if (!RegExp(r'^【(?:停课|补课|调课)】').hasMatch(part)) continue;
-      if (!seen.add(part.trim().replaceAll(RegExp(r'[,，]+$'), ''))) continue;
-      final slots = slot.allMatches(part).toList();
-      if (slots.isEmpty) throw FormatException('无法识别调课时间：$part');
-      final s = slots.first;
-      final week = int.parse(s[1]!);
-      final day = '一二三四五六日'.indexOf(s[2]!.replaceAll('天', '日')) + 1;
-      final first = int.parse(s[3]!);
-      final last = int.parse(s[4]!);
-      if (week < 1 || first < 1 || last < first || last > 13) {
-        throw FormatException('无效调课节次：$part');
+    for (final rawText in _scheduleEntries(text)) {
+      if (!seen.add(rawText)) continue;
+      final tag = _scheduleTag.firstMatch(rawText)!;
+      final kind = tag[1];
+      final payload = rawText.substring(tag.end).trimLeft();
+      if (kind != '停课' && kind != '补课' && kind != '调课') {
+        if (RegExp(r'^[（(]\s*第\s*\d+\s*周\s*周|临时调整|发生临时停课|有补课')
+            .hasMatch(payload)) {
+          throw FormatException('未知调课类型：$rawText');
+        }
+        continue;
       }
-      String? field(String name) =>
-          RegExp('$name为[（(]([^）)]*)[）)]').firstMatch(part)?.group(1);
-      if (part.startsWith('【停课】')) {
+      final source = _readScheduleGroup(payload, rawText);
+      final slot = _slot.firstMatch(source.value);
+      if (slot == null) throw FormatException('无法识别调课时间：$rawText');
+      final (:week, :weekday, :first, :last) = _readScheduleSlot(slot, rawText);
+      final original = source.value.substring(slot.end).trim();
+      if (kind == '停课') {
+        if (original.isNotEmpty ||
+            !RegExp(r'^(?:发生临时停课[。.]?)?$').hasMatch(source.tail)) {
+          throw FormatException('无法识别停课信息：$rawText');
+        }
         result.add(NjuCancelledClass(
-            rawText: part,
-            week: week,
-            weekday: day,
-            startSection: first,
-            endSection: last));
-      } else if (part.startsWith('【补课】')) {
-        result.add(NjuAddedClass(
-            rawText: part,
-            week: week,
-            weekday: day,
-            startSection: first,
-            endSection: last,
-            location: field('教室'),
-            teacher: field('教师')));
-      } else {
-        final room = field('教室');
-        final teacher = field('教师');
-        NjuTimeChange? time;
-        if (slots.length > 1) {
-          final target = slots.last;
-          final a = int.parse(target[3]!);
-          final b = int.parse(target[4]!);
-          if (int.parse(target[1]!) < 1 || a < 1 || b < a || b > 13) {
-            throw FormatException('无效调课目标：$part');
-          }
-          time = NjuTimeChange(
-              newWeek: int.parse(target[1]!),
-              newWeekday:
-                  '一二三四五六日'.indexOf(target[2]!.replaceAll('天', '日')) + 1,
-              newStartSection: a,
-              newEndSection: b);
-        }
-        if (time == null && room == null && teacher == null) {
-          throw FormatException('无法识别调课信息：$part');
-        }
-        result.add(NjuRescheduledClass(
-            rawText: part,
-            week: week,
-            weekday: day,
-            startSection: first,
-            endSection: last,
-            timeChange: time,
-            roomChange: room == null
-                ? null
-                : NjuRoomChange(originalRoom: null, newRoom: room),
-            teacherChange: teacher == null
-                ? null
-                : NjuTeacherChange(
-                    originalTeacher: null, newTeacher: teacher)));
+          rawText: rawText,
+          week: week,
+          weekday: weekday,
+          startSection: first,
+          endSection: last,
+        ));
+        continue;
       }
+
+      final targets = _readScheduleTargets(
+        kind == '补课'
+            ? source.tail.replaceFirst(RegExp(r'^有补课'), '')
+            : source.tail,
+        rawText,
+      );
+      final room = targets['教室'];
+      final teacher = targets['教师'];
+      final newTime = targets['时间'];
+      if (kind == '补课') {
+        if (newTime != null) throw FormatException('无效补课时间：$rawText');
+        result.add(NjuAddedClass(
+          rawText: rawText,
+          week: week,
+          weekday: weekday,
+          startSection: first,
+          endSection: last,
+          location: room,
+          teacher: teacher,
+        ));
+        continue;
+      }
+
+      if (targets.isEmpty) throw FormatException('无法识别调课信息：$rawText');
+      NjuTimeChange? time;
+      if (newTime != null) {
+        final targetSlot = _slot.firstMatch(newTime);
+        if (targetSlot == null || targetSlot.end != newTime.length) {
+          throw FormatException('无效调课目标：$rawText');
+        }
+        final target = _readScheduleSlot(targetSlot, rawText);
+        time = NjuTimeChange(
+          newWeek: target.week,
+          newWeekday: target.weekday,
+          newStartSection: target.first,
+          newEndSection: target.last,
+        );
+      }
+      result.add(NjuRescheduledClass(
+        rawText: rawText,
+        week: week,
+        weekday: weekday,
+        startSection: first,
+        endSection: last,
+        timeChange: time,
+        roomChange: room == null
+            ? null
+            : NjuRoomChange(
+                originalRoom: original.isEmpty ? null : original,
+                newRoom: room),
+        teacherChange: teacher == null
+            ? null
+            : NjuTeacherChange(
+                originalTeacher:
+                    original.isEmpty || room != null ? null : original,
+                newTeacher: teacher,
+              ),
+      ));
     }
   }
   return result;
@@ -160,48 +275,75 @@ List<NjuCourseEvent> applyScheduleRules(
       day(e.start) == day(date(c.week!, c.weekday!)) &&
       e.start == at(e.start, sectionStarts[c.startSection! - 1]) &&
       e.end == at(e.end, sectionEnds[c.endSection! - 1]);
-  for (final c in changes.where((c) => c is! NjuAddedClass)) {
-    final d = date(c.week!, c.weekday!);
-    final start = at(d, sectionStarts[c.startSection! - 1]);
-    final end = at(d, sectionEnds[c.endSection! - 1]);
-    for (final e in sessions) {
-      if (e.start.isBefore(end) && e.end.isAfter(start) && !matches(e, c)) {
-        throw FormatException('暂不支持部分节次调课，请核对：${c.rawText}');
+  final originalSessions = {
+    for (final session in sessions) _sessionIdentity(session): session,
+  }.values;
+  final changesBySession = <NjuCourseEvent, List<NjuScheduleChange>>{};
+  for (final change in changes.where((c) => c is! NjuAddedClass)) {
+    final d = date(change.week!, change.weekday!);
+    final start = at(d, sectionStarts[change.startSection! - 1]);
+    final end = at(d, sectionEnds[change.endSection! - 1]);
+    var matching = <NjuCourseEvent>[];
+    for (final event in originalSessions) {
+      if (!event.start.isBefore(end) || !event.end.isAfter(start)) continue;
+      if (!matches(event, change)) {
+        throw FormatException('暂不支持部分节次调课，请核对：${change.rawText}');
       }
+      matching.add(event);
+    }
+
+    if (change is NjuRescheduledClass) {
+      if (matching.isEmpty) {
+        throw FormatException('未找到调课对应的原课程，请核对：${change.rawText}');
+      }
+      final room = change.roomChange;
+      if (room != null && matching.length > 1) {
+        matching = matching
+            .where((event) => event.location == room.originalRoom)
+            .toList();
+        if (room.originalRoom == null || matching.length != 1) {
+          throw FormatException('无法确定调课对应的原教室，请核对：${change.rawText}');
+        }
+      }
+    }
+    for (final event in matching) {
+      changesBySession.putIfAbsent(event, () => []).add(change);
     }
   }
+
   final protected = <NjuCourseEvent>{};
-  var events = [...sessions];
-  // Match against original occurrences so room/teacher edits cannot hide a time edit.
-  for (final original in sessions) {
+  final events = <NjuCourseEvent>[];
+  for (final original in originalSessions) {
+    final applicable = changesBySession[original] ?? const [];
+    if (applicable.any((change) => change is NjuCancelledClass)) continue;
+
     var event = original;
-    var cancelled = false;
     var timeChanged = false;
-    for (final c in changes.where((c) => matches(original, c))) {
-      if (c is NjuCancelledClass) cancelled = true;
-      if (c is NjuRescheduledClass) {
-        final t = c.timeChange;
-        final d = t == null
+    for (final change in applicable.whereType<NjuRescheduledClass>()) {
+      final time = change.timeChange;
+      final targetDate = time == null
+          ? null
+          : date(
+              time.newWeek ?? change.week!, time.newWeekday ?? change.weekday!);
+      event = reviseEvent(
+        event,
+        start: targetDate == null
             ? null
-            : date(t.newWeek ?? c.week!, t.newWeekday ?? c.weekday!);
-        event = reviseEvent(event,
-            start: d == null
-                ? null
-                : at(d,
-                    sectionStarts[(t!.newStartSection ?? c.startSection!) - 1]),
-            end: d == null
-                ? null
-                : at(d, sectionEnds[(t!.newEndSection ?? c.endSection!) - 1]),
-            location: c.roomChange?.newRoom,
-            teacher: c.teacherChange?.newTeacher);
-        timeChanged |= t != null;
-      }
+            : at(
+                targetDate,
+                sectionStarts[
+                    (time!.newStartSection ?? change.startSection!) - 1]),
+        end: targetDate == null
+            ? null
+            : at(targetDate,
+                sectionEnds[(time!.newEndSection ?? change.endSection!) - 1]),
+        location: change.roomChange?.newRoom,
+        teacher: change.teacherChange?.newTeacher,
+      );
+      timeChanged |= time != null;
     }
-    events.remove(original);
-    if (!cancelled) {
-      events.add(event);
-      if (timeChanged) protected.add(event);
-    }
+    events.add(event);
+    if (timeChanged) protected.add(event);
   }
   for (final c in changes.whereType<NjuAddedClass>()) {
     final template =
@@ -212,7 +354,8 @@ List<NjuCourseEvent> applyScheduleRules(
         start: at(d, sectionStarts[c.startSection! - 1]),
         end: at(d, sectionEnds[c.endSection! - 1]),
         location: c.location,
-        teacher: c.teacher);
+        teacher: c.teacher,
+        teacherLabel: '本次授课教师');
     events.add(event);
     protected.add(event);
   }
@@ -241,8 +384,9 @@ List<NjuCourseEvent> applyScheduleRules(
       result.add(e);
     }
   }
-  return {
-    for (final e in result) '${e.courseId}|${e.start}|${e.end}|${e.location}': e
-  }.values.toList()
+  return {for (final e in result) _sessionIdentity(e): e}.values.toList()
     ..sort((a, b) => a.start.compareTo(b.start));
 }
+
+(String, DateTime, DateTime, String?) _sessionIdentity(NjuCourseEvent event) =>
+    (event.courseId, event.start, event.end, event.location);

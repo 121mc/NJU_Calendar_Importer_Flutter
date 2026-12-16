@@ -740,7 +740,7 @@ void main() {
         'KSJC': 1,
         'JSJC': 2,
         'SKXQ': 1,
-        'SKZC': '1111',
+        'SKZC': '11111',
         'KCM': '数据结构',
         'KCH': 'CS101',
         'JASMC': '原教室',
@@ -805,7 +805,8 @@ void main() {
         ),
       );
 
-    final bundle = await NjuScheduleService(FakeAuthService(dio))
+    final bundle = await NjuScheduleService(FakeAuthService(dio),
+            holidayService: EmptyHolidayService())
         .fetchUndergradScheduleForSemester(
       undergradSession(),
       semesterId: '2026-2027-1',
@@ -819,11 +820,10 @@ void main() {
     expect(course.addedClasses, hasLength(1));
     expect(course.cancelledClasses, hasLength(3));
     expect(course.rescheduledClasses, hasLength(4));
-    expect(course.unparsedScheduleChanges, hasLength(1));
-    expect(course.unparsedScheduleChanges.single, contains('临时调整时间为'));
+    expect(course.unparsedScheduleChanges, isEmpty);
     expect(course.details.teacher, '张老师');
 
-    expect(course.sessions, hasLength(3));
+    expect(course.sessions, hasLength(5));
     expect(
       course.sessions.any((event) => event.start == DateTime(2026, 9, 14, 8)),
       isFalse,
@@ -838,27 +838,36 @@ void main() {
     );
     expect(firstWeek.location, '新教室');
     expect(firstWeek.description, contains('教师：新教师'));
+    expect('新教师'.allMatches(firstWeek.description), hasLength(1));
+    expect(firstWeek.description, isNot(contains('张老师')));
     expect(
         firstWeek.description, contains('import_key=${firstWeek.importKey}'));
 
     final thirdWeekEvents = course.sessions
         .where((event) => event.start == DateTime(2026, 9, 21, 8))
         .toList();
-    expect(thirdWeekEvents, hasLength(1));
-    expect(thirdWeekEvents.single.location, '补课教室待确认');
+    expect(thirdWeekEvents.map((event) => event.location),
+        unorderedEquals(['原教室', '补课教室待确认']));
     expect(
       thirdWeekEvents
           .firstWhere((event) => event.location == '补课教室待确认')
           .description,
       contains('import_key='),
     );
+    final moved = course.sessions.singleWhere(
+      (event) => event.start == DateTime(2026, 10, 6, 10, 10),
+    );
+    expect(moved.end, DateTime(2026, 10, 6, 12));
+    expect(
+        course.sessions.any((event) => event.start == DateTime(2026, 10, 5, 8)),
+        isFalse);
     final makeup = course.sessions.singleWhere(
       (event) => event.start == DateTime(2026, 12, 24, 16, 10),
     );
     expect(makeup.end, DateTime(2026, 12, 24, 18));
     expect(makeup.location, '费A-318');
     expect(makeup.description, contains('本次授课教师：李重'));
-    expect(bundle.events, hasLength(3));
+    expect(bundle.events, hasLength(5));
   });
 
   test('keeps schedule changes isolated between classes of one course',

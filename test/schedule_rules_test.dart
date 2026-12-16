@@ -7,12 +7,13 @@ import 'package:dio/dio.dart';
 void main() {
   final anchor = DateTime(2026, 9, 7);
   NjuCourseEvent event(int day,
-          {NjuCourseEventKind kind = NjuCourseEventKind.session}) =>
+          {NjuCourseEventKind kind = NjuCourseEventKind.session,
+          String location = 'A'}) =>
       NjuCourseEvent(
           title: '课程',
           start: DateTime(2026, 9, day, 8),
           end: DateTime(2026, 9, day, 9, 50),
-          location: 'A',
+          location: location,
           description: 'semester_id=2026-2027-1\nimport_key=old',
           importKey: 'old',
           courseId: 'c',
@@ -69,14 +70,73 @@ void main() {
     expect(result.single.start.day, 12);
   });
   test('teacher commas do not split a change', () {
-    final changes = parseScheduleChanges(
-        ['【调课】(第1周 周一 1-2节 001,002) 临时调整教师为(新老师),【停课】(第2周 周一 1-2节) 发生临时停课']);
+    const teacher = '【调课】(第1周 周一 1-2节 001,002) 临时调整教师为(新老师)';
+    final changes =
+        parseScheduleChanges(['$teacher,【停课】(第2周 周一 1-2节) 发生临时停课', teacher]);
     expect(changes.length, 2);
-    expect((changes.first as NjuRescheduledClass).teacherChange!.newTeacher,
-        '新老师');
+    final change = changes.first as NjuRescheduledClass;
+    expect(change.rawText, teacher);
+    expect(change.teacherChange!.originalTeacher, '001,002');
+    expect(change.teacherChange!.newTeacher, '新老师');
+  });
+  test('retains nested parentheses and accepts an empty original room', () {
+    const info = '【调课】(第1周 周一 1-2节 ) 临时调整教室为(南园综合楼（食堂所在楼）513)';
+    final changes = parseScheduleChanges([info]);
+    final room = (changes.single as NjuRescheduledClass).roomChange!;
+    expect(room.originalRoom, isNull);
+    expect(room.newRoom, '南园综合楼（食堂所在楼）513');
+    expect(applyScheduleRules([event(7)], anchor, changes, []).single.location,
+        room.newRoom);
+  });
+  test('only explicit time clauses reschedule the time', () {
+    const room = '临时调整教室为(第18周 周四 1-2节借用教室【实验室】)';
+    const prefix = '【调课】(第1周 周一 1-2节 A) ';
+    final roomOnly = parseScheduleChanges(['$prefix$room']);
+    final roomChange = roomOnly.single as NjuRescheduledClass;
+    expect(roomChange.timeChange, isNull);
+    expect(roomChange.roomChange!.newRoom, '第18周 周四 1-2节借用教室【实验室】');
+    expect(applyScheduleRules([event(7)], anchor, roomOnly, []).single.start,
+        event(7).start);
+
+    final combined =
+        parseScheduleChanges(['$prefix$room，临时调整时间为（第1周 周二 3-4节）']);
+    final moved = applyScheduleRules([event(7)], anchor, combined, []).single;
+    expect(moved.start, DateTime(2026, 9, 8, 10, 10));
+    expect(moved.location, roomChange.roomChange!.newRoom);
+  });
+  test('room change keeps a parallel session and reports unresolved matches',
+      () {
+    const info = '【调课】(第1周 周一 1-2节 A) 临时调整教室为(B)';
+    final changes = parseScheduleChanges([info]);
+    final sessions = [event(7), event(7), event(7, location: 'C')];
+    expect(
+        applyScheduleRules(sessions, anchor, changes, [])
+            .map((e) => e.location),
+        unorderedEquals(['B', 'C']));
+    final includesRawText = throwsA(isA<FormatException>()
+        .having((error) => error.message, 'message', contains(info)));
+    expect(() => applyScheduleRules([event(8)], anchor, changes, []),
+        includesRawText);
+    expect(
+        () => applyScheduleRules(
+            [event(7, location: 'C'), event(7, location: 'D')],
+            anchor,
+            changes,
+            []),
+        includesRawText);
   });
   test('unknown changes fail explicitly', () {
-    expect(() => parseScheduleChanges(['【调课】未知格式']), throwsFormatException);
+    for (final info in [
+      '【调课】未知格式',
+      '【未知】(第1周 周一 1-2节) 临时调整时间为(第1周 周二 3-4节)',
+      '【调课】(第1周 周一 1-2节 A) 临时调整教室为()',
+      '【调课】(第1周 周一 1-2节) 临时调整时间为(第1周 周二 3-4节待定)',
+    ]) {
+      expect(
+          () => parseScheduleChanges([info]),
+          throwsA(isA<FormatException>()
+              .having((error) => error.message, 'message', contains(info))));
+    }
   });
   test('date validation rejects normalized invalid dates', () {
     expect(() => HolidayRule.parseDate('2026-02-30'), throwsFormatException);
